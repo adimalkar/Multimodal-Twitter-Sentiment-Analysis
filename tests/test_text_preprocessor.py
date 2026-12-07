@@ -1,0 +1,227 @@
+import math
+
+import pytest
+
+from src.text_preprocessor import TweetPreprocessor
+
+
+class TestUnicodeAndHtmlNormalization:
+    def test_unescapes_html_entities(self):
+        pp = TweetPreprocessor()
+        assert pp.clean_text("Cats &amp; Dogs &lt;3") == "cats & dogs love"
+
+    def test_removes_zero_width_and_normalizes_whitespace(self):
+        pp = TweetPreprocessor()
+        raw = "Hello\u200b\ufeff\xa0world\n\t  today!"
+        assert pp.clean_text(raw) == "hello world today!"
+
+    def test_normalizes_curly_apostrophes_before_contraction_expansion(self):
+        pp = TweetPreprocessor()
+        assert pp.clean_text("I\u2019m sure he didn\u2019t go") == "i am sure he did not go"
+
+    @pytest.mark.parametrize("bad_input", [None, 123, 4.5, float("nan"), [], {}])
+    def test_non_string_returns_empty_string(self, bad_input):
+        pp = TweetPreprocessor()
+        assert pp.clean_text(bad_input) == ""
+
+
+class TestUrlsMentionsAndRetweets:
+    def test_strips_http_https_and_www_case_insensitively(self):
+        pp = TweetPreprocessor()
+        raw = "Visit HTTPS://Example.COM/path and www.test.org/page!"
+        assert pp.clean_text(raw) == "visit and !"
+
+    def test_url_token_replacement_preserves_custom_token_casing(self):
+        pp = TweetPreprocessor(url_token="<URL>", lowercase=True)
+        raw = "Check https://t.co/xyz123!"
+        assert pp.clean_text(raw) == "check <URL> !"
+
+    def test_strips_mentions_and_preserves_email_addresses(self):
+        pp = TweetPreprocessor()
+        raw = "Hey @alice_123 email support@example.com please"
+        assert pp.clean_text(raw) == "hey email support@example.com please"
+
+    def test_mention_token_replacement(self):
+        pp = TweetPreprocessor(mention_token="<USER>")
+        assert pp.clean_text("Thanks @bob!") == "thanks <USER> !"
+
+    def test_strips_rt_prefix_and_leading_colon(self):
+        pp = TweetPreprocessor()
+        assert pp.clean_text("RT @alice: I love this!") == "i love this!"
+        assert pp.clean_text("rt @bob: amazing") == "amazing"
+
+    def test_rt_prefix_with_mention_token(self):
+        pp = TweetPreprocessor(mention_token="<USER>")
+        assert pp.clean_text("RT @alice: Great work") == "<USER> great work"
+
+    def test_strip_rt_disabled_keeps_rt(self):
+        pp = TweetPreprocessor(strip_rt=False)
+        assert pp.clean_text("RT @alice: Great work") == "rt : great work"
+
+
+class TestHashtagHandling:
+    def test_splits_camelcase_acronyms_underscores_and_digits(self):
+        pp = TweetPreprocessor()
+        assert pp.clean_text("#BestDayEver") == "best day ever"
+        assert pp.clean_text("#USAToday") == "usa today"
+        assert pp.clean_text("#COVID19Update") == "covid 19 update"
+        assert pp.clean_text("#not_happy_today") == "not happy today"
+        assert pp.clean_text("#iLovePython") == "i love python"
+
+    def test_split_hashtags_false_keeps_compound_word(self):
+        pp = TweetPreprocessor(split_hashtags=False)
+        assert pp.clean_text("#BestDayEver") == "bestdayever"
+
+    def test_preserve_hashtags_false_removes_hashtags(self):
+        pp = TweetPreprocessor(preserve_hashtags=False)
+        assert pp.clean_text("So excited #BestDayEver") == "so excited"
+
+
+class TestEmoticonsAndEmojis:
+    def test_normalizes_ascii_emoticons(self):
+        pp = TweetPreprocessor()
+        assert pp.clean_text("Great news :) <3") == "great news smile love"
+        assert pp.clean_text("So disappointed :( </3") == "so disappointed sad heartbreak"
+        assert pp.clean_text("No way :O") == "no way surprised"
+
+    def test_emoticons_do_not_match_times_or_paths(self):
+        pp = TweetPreprocessor()
+        assert pp.clean_text("Meeting at 10:30 on C:/docs") == "meeting at 10:30 on c:/docs"
+
+    def test_normalizes_unicode_emojis_with_spacing(self):
+        pp = TweetPreprocessor()
+        assert pp.clean_text("Love this😍😍🔥") == "love this love love fire"
+        assert pp.clean_text("Terrible service 😡👎") == "terrible service angry thumbs down"
+
+    def test_disable_emoticon_and_emoji_normalization(self):
+        pp = TweetPreprocessor(normalize_emoticons=False, normalize_emojis=False)
+        assert pp.clean_text("Happy :) 😍") == "happy :) 😍"
+
+
+class TestElongationContractionsAndSlang:
+    def test_normalizes_elongated_characters_preserving_valid_doubles(self):
+        pp = TweetPreprocessor()
+        assert pp.clean_text("sooooo goooood happpy") == "soo good happy"
+
+    def test_disable_elongation_normalization(self):
+        pp = TweetPreprocessor(normalize_elongation=False)
+        assert pp.clean_text("sooooo") == "sooooo"
+
+    def test_expands_contractions_and_preserves_case_when_not_lowercased(self):
+        pp = TweetPreprocessor(lowercase=False)
+        assert pp.clean_text("I'm sure Don't CAN'T") == "I am sure Do not CANNOT"
+
+    def test_normalizes_twitter_slang(self):
+        pp = TweetPreprocessor()
+        assert pp.clean_text("tbh idk why u did that smh") == (
+            "to be honest i do not know why you did that shaking my head"
+        )
+        assert pp.clean_text("coffee w/o sugar pls") == "coffee without sugar please"
+
+    def test_disable_slang_normalization(self):
+        pp = TweetPreprocessor(normalize_slang=False)
+        assert pp.clean_text("tbh idk") == "tbh idk"
+
+
+class TestNegationScoping:
+    def test_marks_negation_scope_until_clause_boundary(self):
+        pp = TweetPreprocessor(mark_negation=True)
+        cleaned = pp.clean_text("I don't like this movie, but the soundtrack is great!")
+        assert cleaned == "i do not like_NEG this_NEG movie_NEG, but the soundtrack is great!"
+
+    def test_punctuation_terminates_negation_scope(self):
+        pp = TweetPreprocessor(mark_negation=True)
+        cleaned = pp.clean_text("Not bad at all! Really enjoyed it.")
+        assert cleaned == "not bad_NEG at_NEG all_NEG! really enjoyed it."
+
+    def test_placeholders_are_not_negation_tagged(self):
+        pp = TweetPreprocessor(
+            mark_negation=True,
+            url_token="<URL>",
+            mention_token="<USER>",
+        )
+        cleaned = pp.clean_text("I cannot stand @bob https://t.co/abc")
+        assert cleaned == "i cannot stand_NEG <USER> <URL>"
+
+    def test_scope_negations_standalone_handles_unexpanded_and_curly_contractions(self):
+        pp = TweetPreprocessor()
+        assert pp.scope_negations("I didn’t want that") == "I didn’t want_NEG that_NEG"
+        assert pp.scope_negations("") == ""
+
+
+class TestBatchProcess:
+    def test_preserves_length_for_mixed_and_null_items(self):
+        pp = TweetPreprocessor()
+        items = ["Hello!", None, "", "   ", float("nan"), 42, "Great #DayTwo"]
+        out = pp.batch_process(items)
+        assert len(out) == len(items)
+        assert out == ["hello!", "", "", "", "", "", "great day two"]
+
+    def test_drop_empty_filters_blank_results(self):
+        pp = TweetPreprocessor()
+        items = ["Hello!", None, "   ", "https://t.co/onlyurl", "Good :)"]
+        assert pp.batch_process(items, drop_empty=True) == ["hello!", "good smile"]
+
+    def test_none_input_returns_empty_list(self):
+        pp = TweetPreprocessor()
+        assert pp.batch_process(None) == []
+
+    def test_accepts_generator_input(self):
+        pp = TweetPreprocessor()
+        gen = (t for t in ("First #Tweet", "Second #Tweet"))
+        assert pp.batch_process(gen) == ["first tweet", "second tweet"]
+
+
+class TestExtractFeatures:
+    EXPECTED_KEYS = frozenset({
+        "caps_ratio",
+        "exclamation_count",
+        "question_count",
+        "hashtags",
+        "mention_count",
+        "url_count",
+        "emoji_count",
+        "elongated_count",
+        "has_negation",
+        "cleaned_text",
+    })
+
+    @pytest.mark.parametrize("invalid", [None, "", "   ", 123, math.nan])
+    def test_schema_is_consistent_for_empty_and_non_string_inputs(self, invalid):
+        pp = TweetPreprocessor()
+        feats = pp.extract_features(invalid)
+        assert set(feats.keys()) == self.EXPECTED_KEYS
+        assert feats["caps_ratio"] == 0.0
+        assert feats["exclamation_count"] == 0
+        assert feats["question_count"] == 0
+        assert feats["hashtags"] == []
+        assert feats["mention_count"] == 0
+        assert feats["url_count"] == 0
+        assert feats["emoji_count"] == 0
+        assert feats["elongated_count"] == 0
+        assert feats["has_negation"] is False
+        assert feats["cleaned_text"] == ""
+
+    def test_extracts_structural_sentiment_features_accurately(self):
+        pp = TweetPreprocessor()
+        raw = "RT @USER: I! LOVE THIS sooooo much!! Why?! 😍 #BestDay https://t.co/xyz"
+        feats = pp.extract_features(raw)
+
+        assert set(feats.keys()) == self.EXPECTED_KEYS
+        assert feats["exclamation_count"] == 4
+        assert feats["question_count"] == 1
+        assert feats["hashtags"] == ["BestDay"]
+        assert feats["mention_count"] == 1
+        assert feats["url_count"] == 1
+        assert feats["emoji_count"] == 1
+        assert feats["elongated_count"] == 1
+        assert feats["has_negation"] is False
+        # Content words exclude RT, @USER, URL -> ["I!", "LOVE", "THIS", "sooooo", "much!!", "Why?!", "😍", "#BestDay"]
+        # Uppercase >1 alpha chars: LOVE, THIS -> 2/8 = 0.25
+        assert feats["caps_ratio"] == 0.25
+        assert feats["cleaned_text"] == "i! love this soo much!! why?! love best day"
+
+    def test_detects_negation_in_features(self):
+        pp = TweetPreprocessor()
+        assert pp.extract_features("I can't stand delays")["has_negation"] is True
+        assert pp.extract_features("Absolutely wonderful day")["has_negation"] is False

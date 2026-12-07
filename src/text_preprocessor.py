@@ -1,87 +1,601 @@
+from __future__ import annotations
+
+import html
 import re
-import string
-from typing import List, Dict, Any, Optional
+from collections.abc import Iterable
+from typing import Any
+
+_URL_SENTINEL = "\x00url\x00"
+_MENTION_SENTINEL = "\x00mention\x00"
+
+_ZERO_WIDTH_RE = re.compile(r"[\x00\u200b\u200c\u200d\ufeff\u2060]")
+_UNICODE_SPACE_RE = re.compile(r"[\xa0\u2000-\u200a\u202f\u205f\u3000]")
+_QUOTE_TRANS = str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"'})
+
+_ELONGATION_RE = re.compile(r"([a-zA-Z])\1{2,}")
+_CAMEL_LOWER_UPPER_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_ALPHA_DIGIT_RE = re.compile(r"([a-zA-Z])(\d)")
+_DIGIT_ALPHA_RE = re.compile(r"(\d)([a-zA-Z])")
+
+_TOKEN_PUNCT_RE = re.compile(r"^(.+?)([.!?,;:]+)$")
+
+# Curated ASCII emoticons mapped to sentiment-preserving words.
+_EMOTICON_MAP: dict[str, str] = {
+    ":-)": "smile",
+    ":)": "smile",
+    "(:": "smile",
+    "(-:": "smile",
+    "=)": "smile",
+    ":]": "smile",
+    ":-D": "laugh",
+    ":D": "laugh",
+    "=D": "laugh",
+    "xD": "laugh",
+    "XD": "laugh",
+    "^_^": "happy",
+    "^^": "happy",
+    "<3": "love",
+    "</3": "heartbreak",
+    ":-(": "sad",
+    ":(": "sad",
+    "):": "sad",
+    ")-:": "sad",
+    "=(": "sad",
+    ":[": "sad",
+    ":'(": "cry",
+    ":'-(": "cry",
+    "T_T": "cry",
+    "ToT": "cry",
+    ";-)": "wink",
+    ";)": "wink",
+    ";D": "wink",
+    ":-P": "playful",
+    ":P": "playful",
+    ":-p": "playful",
+    ":p": "playful",
+    ";P": "playful",
+    ":-/": "skeptical",
+    ":/": "skeptical",
+    ":-\\": "skeptical",
+    ":\\": "skeptical",
+    "-_-": "annoyed",
+    ":-O": "surprised",
+    ":O": "surprised",
+    ":-o": "surprised",
+    ":o": "surprised",
+}
+
+_EMOTICON_PATTERN = re.compile(
+    r"(?:^|(?<=\s))("
+    + "|".join(re.escape(k) for k in sorted(_EMOTICON_MAP, key=len, reverse=True))
+    + r")(?=$|\s|[.!?,;])"
+)
+
+# Curated high-frequency sentiment emojis mapped to descriptive words.
+_EMOJI_MAP: dict[str, str] = {
+    "😀": "happy",
+    "😃": "happy",
+    "😄": "happy",
+    "😁": "happy",
+    "😊": "happy",
+    "🙂": "smile",
+    "😇": "blessed",
+    "😂": "laugh",
+    "🤣": "laugh",
+    "😍": "love",
+    "🥰": "love",
+    "😘": "love",
+    "❤️": "love",
+    "❤": "love",
+    "💕": "love",
+    "💖": "love",
+    "💗": "love",
+    "💙": "love",
+    "💚": "love",
+    "💜": "love",
+    "💔": "heartbreak",
+    "😢": "sad",
+    "😭": "cry",
+    "😞": "sad",
+    "😔": "sad",
+    "😟": "worried",
+    "😕": "confused",
+    "🙁": "sad",
+    "☹️": "sad",
+    "☹": "sad",
+    "😡": "angry",
+    "🤬": "angry",
+    "😠": "angry",
+    "😤": "frustrated",
+    "😱": "shocked",
+    "😨": "scared",
+    "😰": "anxious",
+    "🙄": "eyeroll",
+    "😒": "annoyed",
+    "🤢": "disgusted",
+    "🤮": "disgusted",
+    "👍": "thumbs up",
+    "👎": "thumbs down",
+    "👏": "applause",
+    "🙌": "celebrate",
+    "🎉": "celebrate",
+    "🔥": "fire",
+    "💯": "perfect",
+    "🙏": "please",
+    "✨": "sparkle",
+    "⭐": "star",
+    "😴": "tired",
+    "😎": "cool",
+    "🤔": "thinking",
+}
+
+_EMOJI_PATTERN = re.compile(
+    "|".join(re.escape(k) for k in sorted(_EMOJI_MAP, key=len, reverse=True))
+)
+
+# Unambiguous contractions (both standard apostrophe and common tweet typos).
+_CONTRACTION_MAP: dict[str, str] = {
+    "can't": "cannot",
+    "cant": "cannot",
+    "won't": "will not",
+    "wont": "will not",
+    "shan't": "shall not",
+    "ain't": "is not",
+    "aint": "is not",
+    "don't": "do not",
+    "dont": "do not",
+    "doesn't": "does not",
+    "doesnt": "does not",
+    "didn't": "did not",
+    "didnt": "did not",
+    "isn't": "is not",
+    "isnt": "is not",
+    "aren't": "are not",
+    "arent": "are not",
+    "wasn't": "was not",
+    "wasnt": "was not",
+    "weren't": "were not",
+    "werent": "were not",
+    "haven't": "have not",
+    "havent": "have not",
+    "hasn't": "has not",
+    "hasnt": "has not",
+    "hadn't": "had not",
+    "hadnt": "had not",
+    "couldn't": "could not",
+    "couldnt": "could not",
+    "wouldn't": "would not",
+    "wouldnt": "would not",
+    "shouldn't": "should not",
+    "shouldnt": "should not",
+    "mustn't": "must not",
+    "mustnt": "must not",
+    "needn't": "need not",
+    "i'm": "i am",
+    "i've": "i have",
+    "i'll": "i will",
+    "i'd": "i would",
+    "you're": "you are",
+    "you've": "you have",
+    "you'll": "you will",
+    "you'd": "you would",
+    "he's": "he is",
+    "he'll": "he will",
+    "he'd": "he would",
+    "she's": "she is",
+    "she'll": "she will",
+    "she'd": "she would",
+    "it's": "it is",
+    "it'll": "it will",
+    "it'd": "it would",
+    "we're": "we are",
+    "we've": "we have",
+    "we'll": "we will",
+    "we'd": "we would",
+    "they're": "they are",
+    "they've": "they have",
+    "they'll": "they will",
+    "they'd": "they would",
+    "that's": "that is",
+    "there's": "there is",
+    "here's": "here is",
+    "what's": "what is",
+    "who's": "who is",
+    "where's": "where is",
+    "when's": "when is",
+    "why's": "why is",
+    "how's": "how is",
+    "let's": "let us",
+    "y'all": "you all",
+    "gonna": "going to",
+    "wanna": "want to",
+    "gotta": "got to",
+}
+
+_CONTRACTION_PATTERN = re.compile(
+    r"\b("
+    + "|".join(re.escape(k) for k in sorted(_CONTRACTION_MAP, key=len, reverse=True))
+    + r")\b",
+    re.IGNORECASE,
+)
+
+# Unambiguous Twitter slang and abbreviations.
+_SLANG_MAP: dict[str, str] = {
+    "idk": "i do not know",
+    "imo": "in my opinion",
+    "imho": "in my opinion",
+    "tbh": "to be honest",
+    "smh": "shaking my head",
+    "omg": "oh my god",
+    "ngl": "not going to lie",
+    "nvm": "never mind",
+    "btw": "by the way",
+    "fyi": "for your information",
+    "irl": "in real life",
+    "thx": "thank you",
+    "ty": "thank you",
+    "pls": "please",
+    "plz": "please",
+    "gr8": "great",
+    "b4": "before",
+    "luv": "love",
+    "ily": "i love you",
+    "lol": "laugh",
+    "lmao": "laugh",
+    "rofl": "laugh",
+    "brb": "be right back",
+    "gtg": "got to go",
+    "ttyl": "talk to you later",
+    "afaik": "as far as i know",
+    "w/o": "without",
+    "u": "you",
+    "ur": "your",
+}
+
+_SLANG_PATTERN = re.compile(
+    r"\b("
+    + "|".join(re.escape(k) for k in sorted(_SLANG_MAP, key=len, reverse=True))
+    + r")\b",
+    re.IGNORECASE,
+)
+
+_NEGATION_CUES = frozenset(
+    {
+        "not",
+        "no",
+        "never",
+        "neither",
+        "nor",
+        "none",
+        "nobody",
+        "nothing",
+        "nowhere",
+        "hardly",
+        "barely",
+        "scarcely",
+        "cannot",
+    }
+)
+_CLAUSE_BREAK_WORDS = frozenset(
+    {"but", "however", "although", "though", "yet", "except"}
+)
+_CLAUSE_PUNCT = frozenset({".", "!", "?", ",", ";", ":"})
+
+
+def _match_case(source: str, replacement: str) -> str:
+    """Adjust replacement casing to match the source token when preserving case."""
+    if len(source) > 1 and source.isupper():
+        return replacement.upper()
+    if source and source[0].isupper():
+        return replacement[0].upper() + replacement[1:]
+    return replacement
+
+
+def _replace_with_map(
+    text: str,
+    pattern: re.Pattern[str],
+    mapping: dict[str, str],
+    preserve_case: bool,
+) -> str:
+    """Substitute mapped tokens case-insensitively while optionally preserving case."""
+
+    def _sub(match: re.Match[str]) -> str:
+        token = match.group(0)
+        replacement = mapping[token.lower()]
+        return _match_case(token, replacement) if preserve_case else replacement
+
+    return pattern.sub(_sub, text)
+
+
+def _split_hashtag_text(tag: str) -> str:
+    """Split CamelCase, acronym, underscore, and alphanumeric hashtag tokens."""
+    parts = tag.replace("_", " ")
+    parts = _CAMEL_ACRONYM_RE.sub(r"\1 \2", parts)
+    parts = _CAMEL_LOWER_UPPER_RE.sub(r"\1 \2", parts)
+    parts = _ALPHA_DIGIT_RE.sub(r"\1 \2", parts)
+    parts = _DIGIT_ALPHA_RE.sub(r"\1 \2", parts)
+    return " ".join(parts.split())
+
 
 class TweetPreprocessor:
     """
-    Advanced text preprocessing and normalization pipeline tailored for 
-    multimodal Twitter sentiment analysis models (e.g., BART, BERT, RoBERTa).
-    
-    Handles Twitter-specific artifacts (handles, URLs, hashtags, emojis) 
+    Advanced text preprocessing and normalization pipeline tailored for
+    multimodal Twitter sentiment analysis models (e.g., BART, BERT, RoBERTa, Bi-LSTM, SVM).
+
+    Handles Twitter-specific artifacts (retweets, handles, URLs, hashtags,
+    emoticons, emojis, contractions, slang, elongations, and negations)
     while preserving sentiment-bearing signals.
     """
-    
-    def __init__(self, preserve_hashtags: bool = True, lowercase: bool = True):
+
+    def __init__(
+        self,
+        preserve_hashtags: bool = True,
+        lowercase: bool = True,
+        split_hashtags: bool = True,
+        url_token: str = "",
+        mention_token: str = "",
+        strip_rt: bool = True,
+        expand_contractions: bool = True,
+        normalize_elongation: bool = True,
+        normalize_emoticons: bool = True,
+        normalize_emojis: bool = True,
+        normalize_slang: bool = True,
+        mark_negation: bool = False,
+    ):
         self.preserve_hashtags = preserve_hashtags
         self.lowercase = lowercase
-        
+        self.split_hashtags = split_hashtags
+        self.url_token = url_token
+        self.mention_token = mention_token
+        self.strip_rt = strip_rt
+        self.expand_contractions = expand_contractions
+        self.normalize_elongation = normalize_elongation
+        self.normalize_emoticons = normalize_emoticons
+        self.normalize_emojis = normalize_emojis
+        self.normalize_slang = normalize_slang
+        self.mark_negation = mark_negation
+
         # Regex patterns for Twitter-specific tokens
-        self.url_pattern = re.compile(r'https?://\S+|www\.\S+')
-        self.mention_pattern = re.compile(r'@\w+')
-        self.hashtag_pattern = re.compile(r'#(\w+)')
-        self.whitespace_pattern = re.compile(r'\s+')
+        self.url_pattern = re.compile(
+            r"(?:https?://|www\.)\S+?(?=[.!?,:;\"']*(?:\s|$))",
+            re.IGNORECASE,
+        )
+        self.mention_pattern = re.compile(r"(?<![\w.])@\w+")
+        self.rt_prefix_pattern = re.compile(
+            r"^\s*RT\b(?:\s*:|\s+(?=@\w+))",
+            re.IGNORECASE,
+        )
+        self.leading_mention_colon_pattern = re.compile(r"^(\s*@\w+)\s*:\s*")
+        self.hashtag_pattern = re.compile(r"#(\w+)")
+        self.whitespace_pattern = re.compile(r"\s+")
+
+    def _replace_hashtags(self, text: str) -> str:
+        """Keep, split, or remove hashtags based on configuration."""
+        if not self.preserve_hashtags:
+            return self.hashtag_pattern.sub(" ", text)
+        if not self.split_hashtags:
+            return self.hashtag_pattern.sub(r" \1 ", text)
+        return self.hashtag_pattern.sub(
+            lambda m: f" {_split_hashtag_text(m.group(1))} ",
+            text,
+        )
+
+    def scope_negations(self, text: str) -> str:
+        """
+        Append `_NEG` to tokens within the scope of a negation cue until
+        clause-ending punctuation or a contrastive conjunction.
+        """
+        if not isinstance(text, str) or not text:
+            return ""
+
+        negating = False
+        result: list[str] = []
+
+        for token in text.split():
+            if token in (_URL_SENTINEL, _MENTION_SENTINEL):
+                result.append(token)
+                continue
+
+            punct_match = _TOKEN_PUNCT_RE.match(token)
+            core, punct = punct_match.groups() if punct_match else (token, "")
+            lower_core = core.replace("’", "'").lower()
+
+            if lower_core in _CLAUSE_BREAK_WORDS:
+                negating = False
+                result.append(token)
+            elif lower_core in _NEGATION_CUES or lower_core.endswith("n't"):
+                negating = True
+                result.append(token)
+            elif negating and any(c.isalnum() for c in core):
+                result.append(f"{core}_NEG{punct}")
+            else:
+                result.append(token)
+
+            if any(ch in _CLAUSE_PUNCT for ch in punct):
+                negating = False
+
+        return " ".join(result)
 
     def clean_text(self, text: str) -> str:
         """
-        Cleans and normalizes raw tweet string for NLP embeddings.
-        
+        Cleans and normalizes a raw tweet string for NLP tokenization/embeddings.
+
         Args:
-            text (str): Raw tweet content
-            
+            text (str): Raw tweet content.
+
         Returns:
-            str: Cleaned text suitable for tokenizer ingestion
+            str: Cleaned text suitable for tokenizer or vectorizer ingestion.
         """
         if not isinstance(text, str):
             return ""
-            
-        # 1. Unescape HTML entities (&amp; -> &)
-        import html
-        cleaned = html.unescape(text)
 
-        # 2. Remove URLs
-        cleaned = self.url_pattern.sub('', cleaned)
-        
-        # 3. Remove User Mentions (@user)
-        cleaned = self.mention_pattern.sub('', cleaned)
-        
-        # 4. Handle Hashtags (#happy -> happy)
-        if self.preserve_hashtags:
-            cleaned = self.hashtag_pattern.sub(r'\1', cleaned)
-        else:
-            cleaned = self.hashtag_pattern.sub('', cleaned)
-            
-        # 4. Optional lowercasing
+        # 1. Normalize Unicode artifacts and unescape HTML entities
+        cleaned = html.unescape(text)
+        cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+        cleaned = _UNICODE_SPACE_RE.sub(" ", cleaned)
+        cleaned = cleaned.translate(_QUOTE_TRANS)
+
+        # 2. Strip retweet prefix and optional colon after leading @mention
+        if self.strip_rt:
+            cleaned = self.rt_prefix_pattern.sub("", cleaned)
+            cleaned = self.leading_mention_colon_pattern.sub(r"\1 ", cleaned)
+
+        # 3. Remove or normalize URLs and @mentions before emoticon/slang rules
+        url_rep = f" {_URL_SENTINEL} " if self.url_token else " "
+        cleaned = self.url_pattern.sub(url_rep, cleaned)
+
+        mention_rep = f" {_MENTION_SENTINEL} " if self.mention_token else " "
+        cleaned = self.mention_pattern.sub(mention_rep, cleaned)
+
+        # 4. Normalize ASCII emoticons and Unicode emojis
+        if self.normalize_emoticons:
+            cleaned = _EMOTICON_PATTERN.sub(
+                lambda m: f" {_EMOTICON_MAP[m.group(1)]} ",
+                cleaned,
+            )
+        if self.normalize_emojis:
+            cleaned = _EMOJI_PATTERN.sub(
+                lambda m: f" {_EMOJI_MAP[m.group(0)]} ",
+                cleaned,
+            )
+
+        # 5. Handle hashtags (with optional CamelCase splitting before lowercasing)
+        cleaned = self._replace_hashtags(cleaned)
+
+        # 6. Normalize repeated letters (3+ -> 2, preserving valid doubles like 'good')
+        if self.normalize_elongation:
+            cleaned = _ELONGATION_RE.sub(r"\1\1", cleaned)
+
+        # 7. Expand contractions and normalize Twitter slang
+        preserve_case = not self.lowercase
+        if self.expand_contractions:
+            cleaned = _replace_with_map(
+                cleaned,
+                _CONTRACTION_PATTERN,
+                _CONTRACTION_MAP,
+                preserve_case=preserve_case,
+            )
+        if self.normalize_slang:
+            cleaned = _replace_with_map(
+                cleaned,
+                _SLANG_PATTERN,
+                _SLANG_MAP,
+                preserve_case=preserve_case,
+            )
+
+        # 8. Optional lowercasing
         if self.lowercase:
             cleaned = cleaned.lower()
-            
-        # 5. Remove redundant whitespace / newlines
-        cleaned = self.whitespace_pattern.sub(' ', cleaned).strip()
-        
+
+        # 9. Optional negation scoping (kept before restoring special placeholders)
+        if self.mark_negation:
+            cleaned = self.scope_negations(cleaned)
+
+        # 10. Restore configured URL/mention tokens without altering their casing
+        if self.url_token:
+            cleaned = cleaned.replace(_URL_SENTINEL, self.url_token)
+        if self.mention_token:
+            cleaned = cleaned.replace(_MENTION_SENTINEL, self.mention_token)
+
+        # 11. Collapse redundant whitespace and trim
+        return self.whitespace_pattern.sub(" ", cleaned).strip()
+
+    def batch_process(
+        self,
+        tweets: Iterable[Any] | None,
+        drop_empty: bool = False,
+    ) -> list[str]:
+        """
+        Process an iterable of tweet strings in sequence.
+
+        Args:
+            tweets: Iterable of raw tweet strings (handles None/non-string items safely).
+            drop_empty: When True, omit entries whose cleaned result is empty.
+
+        Returns:
+            List of cleaned tweet strings.
+        """
+        if tweets is None:
+            return []
+        cleaned = [self.clean_text(tweet) for tweet in tweets]
+        if drop_empty:
+            return [item for item in cleaned if item]
         return cleaned
 
-    def batch_process(self, tweets: List[str]) -> List[str]:
-        """Processes a list of tweet strings in sequence."""
-        return [self.clean_text(tweet) for tweet in tweets if tweet]
+    def _count_negations(self, text: str) -> int:
+        """Count negation cues in raw text (including apostrophe contractions)."""
+        normalized = text.translate(_QUOTE_TRANS).lower()
+        tokens = re.findall(r"[a-z]+(?:'[a-z]+)?", normalized)
+        return sum(
+            1
+            for tok in tokens
+            if tok in _NEGATION_CUES
+            or tok.endswith("n't")
+            or (
+                tok in _CONTRACTION_MAP
+                and (
+                    "cannot" in _CONTRACTION_MAP[tok]
+                    or "not" in _CONTRACTION_MAP[tok].split()
+                )
+            )
+        )
 
-    def extract_features(self, text: str) -> Dict[str, Any]:
+    def _empty_features(self) -> dict[str, Any]:
+        return {
+            "caps_ratio": 0.0,
+            "exclamation_count": 0,
+            "question_count": 0,
+            "hashtags": [],
+            "mention_count": 0,
+            "url_count": 0,
+            "emoji_count": 0,
+            "elongated_count": 0,
+            "has_negation": False,
+            "cleaned_text": "",
+        }
+
+    def extract_features(self, text: str) -> dict[str, Any]:
         """
-        Extracts structural sentiment cues before cleaning.
-        
+        Extract structural sentiment cues before cleaning alongside cleaned text.
+
         Returns:
-            Dict: Contains counts of exclamation marks, uppercase words, hashtags
+            Dict containing structural counts/ratios, hashtags, and cleaned_text.
         """
-        if not isinstance(text, str):
-            return {"caps_ratio": 0.0, "exclamations": 0, "hashtags": []}
-            
+        if not isinstance(text, str) or not text.strip():
+            return self._empty_features()
+
         words = text.split()
-        caps_count = sum(1 for w in words if w.isupper() and len(w) > 1)
-        caps_ratio = round(caps_count / max(len(words), 1), 4)
-        exclamations = text.count('!')
+        content_words = [
+            w
+            for w in words
+            if w.upper() != "RT"
+            and not self.url_pattern.match(w)
+            and not self.mention_pattern.match(w)
+        ]
+        caps_count = sum(
+            1
+            for w in content_words
+            if w.isupper() and sum(1 for c in w if c.isalpha()) > 1
+        )
+        caps_ratio = round(caps_count / max(len(content_words), 1), 4)
+
         hashtags = self.hashtag_pattern.findall(text)
-        
+        mention_count = len(self.mention_pattern.findall(text))
+        url_count = len(self.url_pattern.findall(text))
+        emoji_count = len(_EMOJI_PATTERN.findall(text))
+        elongated_count = sum(1 for w in content_words if _ELONGATION_RE.search(w))
+        has_negation = self._count_negations(text) > 0
+
         return {
             "caps_ratio": caps_ratio,
-            "exclamation_count": exclamations,
+            "exclamation_count": text.count("!"),
+            "question_count": text.count("?"),
             "hashtags": hashtags,
-            "cleaned_text": self.clean_text(text)
+            "mention_count": mention_count,
+            "url_count": url_count,
+            "emoji_count": emoji_count,
+            "elongated_count": elongated_count,
+            "has_negation": has_negation,
+            "cleaned_text": self.clean_text(text),
         }
