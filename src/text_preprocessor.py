@@ -18,7 +18,9 @@ _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _ALPHA_DIGIT_RE = re.compile(r"([a-zA-Z])(\d)")
 _DIGIT_ALPHA_RE = re.compile(r"(\d)([a-zA-Z])")
 
-_TOKEN_PUNCT_RE = re.compile(r"^(.+?)([.!?,;:]+)$")
+_SCOPE_TOKEN_RE = re.compile(
+    r"""^(["'(\[{\u2018\u201c«]*)(.+?)([.!?,;:"')\]}\u2019\u201d»]*)$"""
+)
 
 # Curated ASCII emoticons mapped to sentiment-preserving words.
 _EMOTICON_MAP: dict[str, str] = {
@@ -283,6 +285,14 @@ _CLAUSE_BREAK_WORDS = frozenset(
 _CLAUSE_PUNCT = frozenset({".", "!", "?", ",", ";", ":"})
 
 
+def _normalize_unicode(text: str) -> str:
+    """Unescape HTML entities and normalize zero-width, space, and quote chars."""
+    cleaned = html.unescape(text)
+    cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
+    cleaned = _UNICODE_SPACE_RE.sub(" ", cleaned)
+    return cleaned.translate(_QUOTE_TRANS)
+
+
 def _match_case(source: str, replacement: str) -> str:
     """Adjust replacement casing to match the source token when preserving case."""
     if len(source) > 1 and source.isupper():
@@ -397,8 +407,18 @@ class TweetPreprocessor:
                 result.append(token)
                 continue
 
-            punct_match = _TOKEN_PUNCT_RE.match(token)
-            core, punct = punct_match.groups() if punct_match else (token, "")
+            if not any(c.isalnum() for c in token):
+                result.append(token)
+                if token not in _EMOTICON_MAP and any(
+                    ch in _CLAUSE_PUNCT for ch in token
+                ):
+                    negating = False
+                continue
+
+            token_match = _SCOPE_TOKEN_RE.match(token)
+            leading, core, trailing = (
+                token_match.groups() if token_match else ("", token, "")
+            )
             lower_core = core.replace("’", "'").lower()
 
             if lower_core in _CLAUSE_BREAK_WORDS:
@@ -408,11 +428,11 @@ class TweetPreprocessor:
                 negating = True
                 result.append(token)
             elif negating and any(c.isalnum() for c in core):
-                result.append(f"{core}_NEG{punct}")
+                result.append(f"{leading}{core}_NEG{trailing}")
             else:
                 result.append(token)
 
-            if any(ch in _CLAUSE_PUNCT for ch in punct):
+            if any(ch in _CLAUSE_PUNCT for ch in trailing):
                 negating = False
 
         return " ".join(result)
@@ -431,10 +451,7 @@ class TweetPreprocessor:
             return ""
 
         # 1. Normalize Unicode artifacts and unescape HTML entities
-        cleaned = html.unescape(text)
-        cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
-        cleaned = _UNICODE_SPACE_RE.sub(" ", cleaned)
-        cleaned = cleaned.translate(_QUOTE_TRANS)
+        cleaned = _normalize_unicode(text)
 
         # 2. Strip retweet prefix and optional colon after leading @mention
         if self.strip_rt:
@@ -525,7 +542,7 @@ class TweetPreprocessor:
 
     def _count_negations(self, text: str) -> int:
         """Count negation cues in raw text (including apostrophe contractions)."""
-        normalized = text.translate(_QUOTE_TRANS).lower()
+        normalized = _normalize_unicode(text).lower()
         tokens = re.findall(r"[a-z]+(?:'[a-z]+)?", normalized)
         return sum(
             1
@@ -562,16 +579,20 @@ class TweetPreprocessor:
         Returns:
             Dict containing structural counts/ratios, hashtags, and cleaned_text.
         """
-        if not isinstance(text, str) or not text.strip():
+        if not isinstance(text, str):
             return self._empty_features()
 
-        words = text.split()
+        normalized = _normalize_unicode(text)
+        if not normalized.strip():
+            return self._empty_features()
+
+        words = normalized.split()
         content_words = [
             w
             for w in words
-            if w.upper() != "RT"
-            and not self.url_pattern.match(w)
-            and not self.mention_pattern.match(w)
+            if w.rstrip(":").upper() != "RT"
+            and not self.url_pattern.search(w)
+            and not self.mention_pattern.search(w)
         ]
         caps_count = sum(
             1
@@ -580,17 +601,20 @@ class TweetPreprocessor:
         )
         caps_ratio = round(caps_count / max(len(content_words), 1), 4)
 
-        hashtags = self.hashtag_pattern.findall(text)
-        mention_count = len(self.mention_pattern.findall(text))
-        url_count = len(self.url_pattern.findall(text))
-        emoji_count = len(_EMOJI_PATTERN.findall(text))
+        url_matches = self.url_pattern.findall(normalized)
+        text_without_urls = self.url_pattern.sub(" ", normalized)
+
+        hashtags = self.hashtag_pattern.findall(text_without_urls)
+        mention_count = len(self.mention_pattern.findall(text_without_urls))
+        url_count = len(url_matches)
+        emoji_count = len(_EMOJI_PATTERN.findall(text_without_urls))
         elongated_count = sum(1 for w in content_words if _ELONGATION_RE.search(w))
-        has_negation = self._count_negations(text) > 0
+        has_negation = self._count_negations(text_without_urls) > 0
 
         return {
             "caps_ratio": caps_ratio,
-            "exclamation_count": text.count("!"),
-            "question_count": text.count("?"),
+            "exclamation_count": text_without_urls.count("!"),
+            "question_count": text_without_urls.count("?"),
             "hashtags": hashtags,
             "mention_count": mention_count,
             "url_count": url_count,
