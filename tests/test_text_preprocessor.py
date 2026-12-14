@@ -148,6 +148,42 @@ class TestNegationScoping:
         assert pp.scope_negations("I didn’t want that") == "I didn’t want_NEG that_NEG"
         assert pp.scope_negations("") == ""
 
+    def test_standalone_punctuation_terminates_negation_scope(self):
+        pp = TweetPreprocessor(
+            mark_negation=True,
+            url_token="<URL>",
+            mention_token="<USER>",
+        )
+        assert (
+            pp.clean_text("I don't like https://t.co/abc. I prefer this")
+            == "i do not like_NEG <URL> . i prefer this"
+        )
+        assert (
+            pp.clean_text("I don't trust @alice! She is great")
+            == "i do not trust_NEG <USER> ! she is great"
+        )
+        plain_pp = TweetPreprocessor(mark_negation=True)
+        assert (
+            plain_pp.clean_text("I don't like @alice, she lied")
+            == "i do not like_NEG , she lied"
+        )
+
+    def test_quoted_and_parenthesized_tokens_respect_negation_boundaries(self):
+        pp = TweetPreprocessor(mark_negation=True)
+        assert (
+            pp.clean_text('I do not like "this." Really great')
+            == 'i do not like_NEG "this_NEG." really great'
+        )
+        assert pp.clean_text('"Not" bad, really good') == '"not" bad_NEG, really good'
+        assert (
+            pp.clean_text("(not good!) Actually fine")
+            == "(not good_NEG!) actually fine"
+        )
+
+    def test_unnormalized_emoticon_does_not_reset_negation_scope(self):
+        pp = TweetPreprocessor(mark_negation=True, normalize_emoticons=False)
+        assert pp.clean_text("Not happy :) really") == "not happy_NEG :) really_NEG"
+
 
 class TestBatchProcess:
     def test_preserves_length_for_mixed_and_null_items(self):
@@ -225,3 +261,38 @@ class TestExtractFeatures:
         pp = TweetPreprocessor()
         assert pp.extract_features("I can't stand delays")["has_negation"] is True
         assert pp.extract_features("Absolutely wonderful day")["has_negation"] is False
+
+    def test_zero_width_only_input_returns_empty_features(self):
+        pp = TweetPreprocessor()
+        feats = pp.extract_features("\u200b\ufeff\xa0")
+        assert set(feats.keys()) == self.EXPECTED_KEYS
+        assert feats["caps_ratio"] == 0.0
+        assert feats["cleaned_text"] == ""
+
+    def test_unescapes_html_entities_before_feature_extraction(self):
+        pp = TweetPreprocessor()
+        feats = pp.extract_features("I can&#39;t believe it &amp; I don&#39;t care!")
+        assert feats["hashtags"] == []
+        assert feats["has_negation"] is True
+        assert feats["exclamation_count"] == 1
+        assert feats["caps_ratio"] == 0.0
+
+    def test_ignores_url_fragments_queries_mentions_and_negations(self):
+        pp = TweetPreprocessor()
+        raw = (
+            "Watch https://youtube.com/watch?v=123#top "
+            "and https://medium.com/@alice/no-way!"
+        )
+        feats = pp.extract_features(raw)
+        assert feats["url_count"] == 2
+        assert feats["question_count"] == 0
+        assert feats["exclamation_count"] == 1
+        assert feats["hashtags"] == []
+        assert feats["mention_count"] == 0
+        assert feats["has_negation"] is False
+
+    def test_excludes_rt_colon_and_parenthesized_mentions_from_caps_ratio(self):
+        pp = TweetPreprocessor()
+        feats = pp.extract_features("RT: (@USER) GREAT day")
+        assert feats["mention_count"] == 1
+        assert feats["caps_ratio"] == 0.5
