@@ -133,7 +133,9 @@ _EMOJI_MAP: dict[str, str] = {
 }
 
 _EMOJI_PATTERN = re.compile(
-    "|".join(re.escape(k) for k in sorted(_EMOJI_MAP, key=len, reverse=True))
+    "("
+    + "|".join(re.escape(k) for k in sorted(_EMOJI_MAP, key=len, reverse=True))
+    + r")[\ufe0f\U0001f3fb-\U0001f3ff]*"
 )
 
 # Unambiguous contractions (both standard apostrophe and common tweet typos).
@@ -256,10 +258,19 @@ _SLANG_MAP: dict[str, str] = {
 }
 
 _SLANG_PATTERN = re.compile(
-    r"\b("
+    r"(?<!\w\.)(?<![\w'-])\b("
     + "|".join(re.escape(k) for k in sorted(_SLANG_MAP, key=len, reverse=True))
-    + r")\b",
+    + r")\b(?!\.\w)(?![\w'-])",
     re.IGNORECASE,
+)
+
+_NEGATION_CONTRACTIONS = frozenset(
+    k
+    for k, v in _CONTRACTION_MAP.items()
+    if "cannot" in v.split() or "not" in v.split()
+)
+_PUNCT_EMOTICONS_LOWER = frozenset(
+    k.lower() for k in _EMOTICON_MAP if any(not c.isalnum() for c in k)
 )
 
 _NEGATION_CUES = frozenset(
@@ -318,6 +329,15 @@ def _replace_with_map(
     return pattern.sub(_sub, text)
 
 
+def _is_negation_cue(token: str) -> bool:
+    """Return True if a normalized lowercase token introduces negation."""
+    return (
+        token in _NEGATION_CUES
+        or token.endswith("n't")
+        or token in _NEGATION_CONTRACTIONS
+    )
+
+
 def _split_hashtag_text(tag: str) -> str:
     """Split CamelCase, acronym, underscore, and alphanumeric hashtag tokens."""
     parts = tag.replace("_", " ")
@@ -368,7 +388,9 @@ class TweetPreprocessor:
 
         # Regex patterns for Twitter-specific tokens
         self.url_pattern = re.compile(
-            r"(?:https?://|www\.)\S+?(?=[.!?,:;\"']*(?:\s|$))",
+            r"(?:https?://|www\.)"
+            r"(?:[^\s()<>[\]{}\"']|\([^\s()]*\)|\[[^\s\[\]]*\])+?"
+            r"(?=[.!?,:;\"'()<>[\]{}]*(?:\s|$))",
             re.IGNORECASE,
         )
         self.mention_pattern = re.compile(r"(?<![\w.])@\w+")
@@ -407,11 +429,13 @@ class TweetPreprocessor:
                 result.append(token)
                 continue
 
+            if token in _EMOTICON_MAP or token.lower() in _PUNCT_EMOTICONS_LOWER:
+                result.append(token)
+                continue
+
             if not any(c.isalnum() for c in token):
                 result.append(token)
-                if token not in _EMOTICON_MAP and any(
-                    ch in _CLAUSE_PUNCT for ch in token
-                ):
+                if any(ch in _CLAUSE_PUNCT for ch in token):
                     negating = False
                 continue
 
@@ -424,7 +448,7 @@ class TweetPreprocessor:
             if lower_core in _CLAUSE_BREAK_WORDS:
                 negating = False
                 result.append(token)
-            elif lower_core in _NEGATION_CUES or lower_core.endswith("n't"):
+            elif _is_negation_cue(lower_core):
                 negating = True
                 result.append(token)
             elif negating and any(c.isalnum() for c in core):
@@ -473,7 +497,7 @@ class TweetPreprocessor:
             )
         if self.normalize_emojis:
             cleaned = _EMOJI_PATTERN.sub(
-                lambda m: f" {_EMOJI_MAP[m.group(0)]} ",
+                lambda m: f" {_EMOJI_MAP[m.group(1)]} ",
                 cleaned,
             )
 
@@ -544,19 +568,7 @@ class TweetPreprocessor:
         """Count negation cues in raw text (including apostrophe contractions)."""
         normalized = _normalize_unicode(text).lower()
         tokens = re.findall(r"[a-z]+(?:'[a-z]+)?", normalized)
-        return sum(
-            1
-            for tok in tokens
-            if tok in _NEGATION_CUES
-            or tok.endswith("n't")
-            or (
-                tok in _CONTRACTION_MAP
-                and (
-                    "cannot" in _CONTRACTION_MAP[tok]
-                    or "not" in _CONTRACTION_MAP[tok].split()
-                )
-            )
-        )
+        return sum(1 for tok in tokens if _is_negation_cue(tok))
 
     def _empty_features(self) -> dict[str, Any]:
         return {
@@ -603,13 +615,14 @@ class TweetPreprocessor:
 
         url_matches = self.url_pattern.findall(normalized)
         text_without_urls = self.url_pattern.sub(" ", normalized)
+        text_without_urls_or_mentions = self.mention_pattern.sub(" ", text_without_urls)
 
         hashtags = self.hashtag_pattern.findall(text_without_urls)
         mention_count = len(self.mention_pattern.findall(text_without_urls))
         url_count = len(url_matches)
         emoji_count = len(_EMOJI_PATTERN.findall(text_without_urls))
         elongated_count = sum(1 for w in content_words if _ELONGATION_RE.search(w))
-        has_negation = self._count_negations(text_without_urls) > 0
+        has_negation = self._count_negations(text_without_urls_or_mentions) > 0
 
         return {
             "caps_ratio": caps_ratio,

@@ -58,6 +58,18 @@ class TestUrlsMentionsAndRetweets:
         pp = TweetPreprocessor(strip_rt=False)
         assert pp.clean_text("RT @alice: Great work") == "rt : great work"
 
+    def test_wrapped_and_balanced_parenthesized_urls(self):
+        pp = TweetPreprocessor(url_token="<URL>")
+        assert pp.clean_text("See (https://t.co/abc) now") == "see ( <URL> ) now"
+        assert pp.clean_text("See [https://t.co/abc] now") == "see [ <URL> ] now"
+        assert pp.clean_text("See <https://t.co/abc> now") == "see < <URL> > now"
+        assert (
+            pp.clean_text(
+                "See (https://en.wikipedia.org/wiki/Python_(programming_language))."
+            )
+            == "see ( <URL> )."
+        )
+
 
 class TestHashtagHandling:
     def test_splits_camelcase_acronyms_underscores_and_digits(self):
@@ -97,6 +109,10 @@ class TestEmoticonsAndEmojis:
         pp = TweetPreprocessor(normalize_emoticons=False, normalize_emojis=False)
         assert pp.clean_text("Happy :) 😍") == "happy :) 😍"
 
+    def test_emojis_with_skin_tone_modifiers_do_not_leave_orphan_modifiers(self):
+        pp = TweetPreprocessor()
+        assert pp.clean_text("Great job 👍🏻👏🏽") == "great job thumbs up applause"
+
 
 class TestElongationContractionsAndSlang:
     def test_normalizes_elongated_characters_preserving_valid_doubles(self):
@@ -121,6 +137,14 @@ class TestElongationContractionsAndSlang:
     def test_disable_slang_normalization(self):
         pp = TweetPreprocessor(normalize_slang=False)
         assert pp.clean_text("tbh idk") == "tbh idk"
+
+    def test_slang_does_not_corrupt_dotted_acronyms_or_hyphenated_compounds(self):
+        pp = TweetPreprocessor()
+        assert (
+            pp.clean_text("The U.S. economy and U-turn in E.U.")
+            == "the u.s. economy and u-turn in e.u."
+        )
+        assert pp.clean_text("miss u... how are u?") == "miss you... how are you?"
 
 
 class TestNegationScoping:
@@ -183,6 +207,17 @@ class TestNegationScoping:
     def test_unnormalized_emoticon_does_not_reset_negation_scope(self):
         pp = TweetPreprocessor(mark_negation=True, normalize_emoticons=False)
         assert pp.clean_text("Not happy :) really") == "not happy_NEG :) really_NEG"
+        assert pp.clean_text("Not happy :D really") == "not happy_NEG :d really_NEG"
+        assert pp.clean_text("Not bad <3 really") == "not bad_NEG <3 really_NEG"
+        assert pp.clean_text("Not a tot anymore") == "not a_NEG tot_NEG anymore_NEG"
+
+    def test_unexpanded_typo_contractions_trigger_negation_scope(self):
+        pp = TweetPreprocessor(mark_negation=True, expand_contractions=False)
+        assert (
+            pp.clean_text("I dont like this movie")
+            == "i dont like_NEG this_NEG movie_NEG"
+        )
+        assert pp.scope_negations("I didnt want that") == "I didnt want_NEG that_NEG"
 
 
 class TestBatchProcess:
@@ -296,3 +331,23 @@ class TestExtractFeatures:
         feats = pp.extract_features("RT: (@USER) GREAT day")
         assert feats["mention_count"] == 1
         assert feats["caps_ratio"] == 0.5
+
+    def test_mentions_with_negation_substrings_do_not_trigger_has_negation(self):
+        pp = TweetPreprocessor()
+        assert (
+            pp.extract_features("RT @not_bad: I love this!")["has_negation"] is False
+        )
+        assert (
+            pp.extract_features("Hey @dont_panic you got this!")["has_negation"]
+            is False
+        )
+        assert (
+            pp.extract_features("RT @not_bad: I do not like this")["has_negation"]
+            is True
+        )
+
+    def test_skin_tone_modified_emojis_counted_accurately(self):
+        pp = TweetPreprocessor()
+        feats = pp.extract_features("Great job 👍🏻👏🏽")
+        assert feats["emoji_count"] == 2
+        assert feats["cleaned_text"] == "great job thumbs up applause"
