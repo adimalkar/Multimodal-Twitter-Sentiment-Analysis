@@ -329,13 +329,20 @@ def _replace_with_map(
     return pattern.sub(_sub, text)
 
 
+_NEGATION_PRONOUN_STEMS = frozenset({"nobody", "nothing", "nowhere"})
+
+
 def _is_negation_cue(token: str) -> bool:
     """Return True if a normalized lowercase token introduces negation."""
-    return (
+    if (
         token in _NEGATION_CUES
         or token.endswith("n't")
         or token in _NEGATION_CONTRACTIONS
-    )
+    ):
+        return True
+    if token.endswith(("'s", "'d", "'ll")):
+        return token.rsplit("'", 1)[0] in _NEGATION_PRONOUN_STEMS
+    return False
 
 
 def _split_hashtag_text(tag: str) -> str:
@@ -388,7 +395,7 @@ class TweetPreprocessor:
 
         # Regex patterns for Twitter-specific tokens
         self.url_pattern = re.compile(
-            r"(?:https?://|www\.)"
+            r"(?<!\w)(?:https?://|(?<![.@])www\.)"
             r"(?:[^\s()<>[\]{}\"']|\([^\s()]*\)|\[[^\s\[\]]*\])+?"
             r"(?=[.!?,:;\"'()<>[\]{}]*(?:\s|$))",
             re.IGNORECASE,
@@ -445,7 +452,9 @@ class TweetPreprocessor:
             )
             lower_core = core.replace("’", "'").lower()
 
-            if lower_core in _CLAUSE_BREAK_WORDS:
+            if core in _EMOTICON_MAP or lower_core in _PUNCT_EMOTICONS_LOWER:
+                result.append(token)
+            elif lower_core in _CLAUSE_BREAK_WORDS:
                 negating = False
                 result.append(token)
             elif _is_negation_cue(lower_core):
@@ -599,13 +608,16 @@ class TweetPreprocessor:
             return self._empty_features()
 
         words = normalized.split()
-        content_words = [
-            w
-            for w in words
-            if w.rstrip(":").upper() != "RT"
-            and not self.url_pattern.search(w)
-            and not self.mention_pattern.search(w)
-        ]
+        content_words: list[str] = []
+        for w in words:
+            if w.rstrip(":").upper() == "RT":
+                continue
+            if self.url_pattern.search(w) or self.mention_pattern.search(w):
+                stripped = self.mention_pattern.sub("", self.url_pattern.sub("", w))
+                if not any(c.isalnum() for c in stripped):
+                    continue
+                w = stripped
+            content_words.append(w)
         caps_count = sum(
             1
             for w in content_words
