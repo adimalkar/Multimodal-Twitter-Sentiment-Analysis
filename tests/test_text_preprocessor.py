@@ -70,6 +70,20 @@ class TestUrlsMentionsAndRetweets:
             == "see ( <URL> )."
         )
 
+    def test_url_pattern_respects_word_dot_and_at_boundaries(self):
+        pp = TweetPreprocessor(normalize_elongation=False)
+        assert pp.clean_text("awww.so cute!") == "awww.so cute!"
+        assert pp.clean_text("awww.omg.com") == "awww.omg.com"
+        assert (
+            pp.clean_text("Email me@www.example.com today")
+            == "email me@www.example.com today"
+        )
+        assert pp.clean_text("sub.www.example.com") == "sub.www.example.com"
+        assert pp.clean_text("visithttps://t.co/abc") == "visithttps://t.co/abc"
+        assert pp.clean_text("link:https://t.co/abc") == "link:"
+        assert pp.clean_text("link:www.test.org/a") == "link:"
+        assert pp.clean_text("I typed www. by mistake") == "i typed www. by mistake"
+
 
 class TestHashtagHandling:
     def test_splits_camelcase_acronyms_underscores_and_digits(self):
@@ -219,6 +233,22 @@ class TestNegationScoping:
         )
         assert pp.scope_negations("I didnt want that") == "I didnt want_NEG that_NEG"
 
+    def test_unnormalized_emoticons_with_punctuation_are_not_neg_tagged(self):
+        pp = TweetPreprocessor(mark_negation=True, normalize_emoticons=False)
+        assert pp.clean_text("Not bad :D, really good") == "not bad_NEG :d, really good"
+        assert pp.clean_text("Not bad <3! Really") == "not bad_NEG <3! really"
+        assert pp.clean_text("Not bad </3. Fine") == "not bad_NEG </3. fine"
+        assert pp.clean_text("Not bad (:D) really") == "not bad_NEG (:d) really_NEG"
+        assert pp.scope_negations("Not bad ToT! Really") == "Not bad_NEG ToT! Really"
+
+    def test_contracted_negation_pronouns_trigger_negation_scope(self):
+        pp = TweetPreprocessor(mark_negation=True)
+        assert pp.clean_text("Nothing's working!") == "nothing's working_NEG!"
+        assert pp.clean_text("Nobody's home") == "nobody's home_NEG"
+        assert pp.clean_text("Nowhere's safe") == "nowhere's safe_NEG"
+        assert pp.clean_text("Nobody'd know") == "nobody'd know_NEG"
+        assert pp.clean_text("Nobody'll care") == "nobody'll care_NEG"
+
 
 class TestBatchProcess:
     def test_preserves_length_for_mixed_and_null_items(self):
@@ -351,3 +381,33 @@ class TestExtractFeatures:
         feats = pp.extract_features("Great job 👍🏻👏🏽")
         assert feats["emoji_count"] == 2
         assert feats["cleaned_text"] == "great job thumbs up applause"
+
+    def test_glued_urls_and_mentions_preserve_content_word_features(self):
+        pp = TweetPreprocessor()
+        url_feats = pp.extract_features("GREAT(https://t.co/abc)")
+        assert url_feats["url_count"] == 1
+        assert url_feats["caps_ratio"] == 1.0
+
+        mention_feats = pp.extract_features("NO!(@alice)")
+        assert mention_feats["mention_count"] == 1
+        assert mention_feats["caps_ratio"] == 1.0
+        assert mention_feats["has_negation"] is True
+
+        elongated_feats = pp.extract_features("SOOOOO(https://t.co/abc)")
+        assert elongated_feats["url_count"] == 1
+        assert elongated_feats["elongated_count"] == 1
+        assert elongated_feats["caps_ratio"] == 1.0
+
+    def test_url_boundaries_and_contracted_negation_pronouns_in_features(self):
+        pp = TweetPreprocessor()
+        assert pp.extract_features("awww.so cute!")["url_count"] == 0
+        email_feats = pp.extract_features("Email me@www.example.com today")
+        assert email_feats["url_count"] == 0
+        assert email_feats["mention_count"] == 0
+
+        for phrase in ("Nobody's home", "Nothing's wrong", "Nowhere's safe"):
+            assert pp.extract_features(phrase)["has_negation"] is True
+        for phrase in ("Nobody'd know", "Nobody'll care"):
+            assert pp.extract_features(phrase)["has_negation"] is True
+        for phrase in ("He's here", "It's fine", "They'll go"):
+            assert pp.extract_features(phrase)["has_negation"] is False
