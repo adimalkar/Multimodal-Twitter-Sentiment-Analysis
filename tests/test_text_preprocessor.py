@@ -84,6 +84,31 @@ class TestUrlsMentionsAndRetweets:
         assert pp.clean_text("link:www.test.org/a") == "link:"
         assert pp.clean_text("I typed www. by mistake") == "i typed www. by mistake"
 
+    def test_url_pattern_rejects_bare_prefixes_with_punctuation_or_emojis(self):
+        pp = TweetPreprocessor(url_token="<URL>", normalize_elongation=False)
+        for text, expected in (
+            ("I typed www.. today", "i typed www.. today"),
+            ("I typed www., right?", "i typed www., right?"),
+            ("I typed www.!", "i typed www.!"),
+            ("I typed www.?", "i typed www.?"),
+            ("I typed www... wait", "i typed www... wait"),
+            ("Check https://! wow", "check https://! wow"),
+            ("Check http://. wow", "check http://. wow"),
+            ("Check www.🔥", "check www. fire"),
+            ("Check https://🔥", "check https:// fire"),
+        ):
+            assert pp.clean_text(text) == expected
+
+    def test_url_pattern_does_not_swallow_glued_emojis_and_keeps_ipv6(self):
+        pp = TweetPreprocessor(url_token="<URL>")
+        assert pp.clean_text("Check https://example.com🔥") == "check <URL> fire"
+        assert pp.clean_text("Check https://example.com🔥!") == "check <URL> fire !"
+        assert pp.clean_text("Check https://example.com🔥wow") == (
+            "check <URL> fire wow"
+        )
+        assert pp.clean_text("Local http://[::1]:8080/api") == "local <URL>"
+        assert pp.clean_text("IDN https://münchen.de/test") == "idn <URL>"
+
 
 class TestHashtagHandling:
     def test_splits_camelcase_acronyms_underscores_and_digits(self):
@@ -132,6 +157,10 @@ class TestElongationContractionsAndSlang:
     def test_normalizes_elongated_characters_preserving_valid_doubles(self):
         pp = TweetPreprocessor()
         assert pp.clean_text("sooooo goooood happpy") == "soo good happy"
+        assert pp.clean_text("NOooo way") == "noo way"
+        assert pp.clean_text("SoOoOoO good") == "soo good"
+        pp_cased = TweetPreprocessor(lowercase=False)
+        assert pp_cased.clean_text("NOooo way") == "NOO way"
 
     def test_disable_elongation_normalization(self):
         pp = TweetPreprocessor(normalize_elongation=False)
@@ -240,6 +269,19 @@ class TestNegationScoping:
         assert pp.clean_text("Not bad </3. Fine") == "not bad_NEG </3. fine"
         assert pp.clean_text("Not bad (:D) really") == "not bad_NEG (:d) really_NEG"
         assert pp.scope_negations("Not bad ToT! Really") == "Not bad_NEG ToT! Really"
+
+    def test_wrapped_punct_emoticons_preserve_negation_unless_clause_ended(self):
+        pp = TweetPreprocessor(mark_negation=True, normalize_emoticons=False)
+        assert pp.clean_text('Not bad ":)" really') == 'not bad_NEG ":)" really_NEG'
+        assert pp.clean_text("Not bad ':)' really") == "not bad_NEG ':)' really_NEG"
+        assert pp.clean_text("Not bad (:) really") == "not bad_NEG (:) really_NEG"
+        assert pp.clean_text('Not happy ":(" really') == 'not happy_NEG ":(" really_NEG'
+        assert pp.clean_text("Not happy (:() really") == "not happy_NEG (:() really_NEG"
+        assert pp.clean_text("Not bad :)) really") == "not bad_NEG :)) really_NEG"
+        assert pp.clean_text('Not bad ":)," really') == 'not bad_NEG ":)," really'
+        assert pp.clean_text("Not bad :), really") == "not bad_NEG :), really"
+        assert pp.clean_text("Not bad :/! really") == "not bad_NEG :/! really"
+        assert pp.clean_text('Not bad ":::" really') == 'not bad_NEG ":::" really'
 
     def test_contracted_negation_pronouns_trigger_negation_scope(self):
         pp = TweetPreprocessor(mark_negation=True)
@@ -411,3 +453,22 @@ class TestExtractFeatures:
             assert pp.extract_features(phrase)["has_negation"] is True
         for phrase in ("He's here", "It's fine", "They'll go"):
             assert pp.extract_features(phrase)["has_negation"] is False
+
+    def test_extract_features_handles_bare_urls_glued_emojis_and_mixed_elongation(self):
+        pp = TweetPreprocessor()
+        bare_excl = pp.extract_features("I typed www.!")
+        assert bare_excl["url_count"] == 0
+        assert bare_excl["exclamation_count"] == 1
+
+        bare_q = pp.extract_features("I typed www.?")
+        assert bare_q["url_count"] == 0
+        assert bare_q["question_count"] == 1
+
+        glued_emoji = pp.extract_features("Check https://example.com🔥")
+        assert glued_emoji["url_count"] == 1
+        assert glued_emoji["emoji_count"] == 1
+        assert glued_emoji["cleaned_text"] == "check fire"
+
+        mixed_elong = pp.extract_features("SoOoOoO good!")
+        assert mixed_elong["elongated_count"] == 1
+        assert mixed_elong["cleaned_text"] == "soo good!"
