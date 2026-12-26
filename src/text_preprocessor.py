@@ -12,7 +12,7 @@ _ZERO_WIDTH_RE = re.compile(r"[\x00\u200b\u200c\u200d\ufeff\u2060]")
 _UNICODE_SPACE_RE = re.compile(r"[\xa0\u2000-\u200a\u202f\u205f\u3000]")
 _QUOTE_TRANS = str.maketrans({"’": "'", "‘": "'", "“": '"', "”": '"'})
 
-_ELONGATION_RE = re.compile(r"([a-zA-Z])\1{2,}")
+_ELONGATION_RE = re.compile(r"([a-zA-Z])\1{2,}", re.IGNORECASE)
 _CAMEL_LOWER_UPPER_RE = re.compile(r"([a-z0-9])([A-Z])")
 _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _ALPHA_DIGIT_RE = re.compile(r"([a-zA-Z])(\d)")
@@ -131,6 +131,24 @@ _EMOJI_MAP: dict[str, str] = {
     "😎": "cool",
     "🤔": "thinking",
 }
+
+_EMOJI_STOP_CHARS = (
+    "".join(sorted({c for k in _EMOJI_MAP for c in k} | {"\ufe0f"}))
+    + "\U0001f3fb-\U0001f3ff"
+)
+
+_WRAPPED_PUNCT_EMOTICON_RE = re.compile(
+    r"""^(["'(\[{\u2018\u201c«]*)(?P<emo>"""
+    + "|".join(
+        re.escape(k)
+        for k in sorted(
+            (k for k in _EMOTICON_MAP if not any(c.isalnum() for c in k)),
+            key=len,
+            reverse=True,
+        )
+    )
+    + r""")([.!?,;:"')\]}\u2019\u201d»]*)$"""
+)
 
 _EMOJI_PATTERN = re.compile(
     "("
@@ -396,8 +414,11 @@ class TweetPreprocessor:
         # Regex patterns for Twitter-specific tokens
         self.url_pattern = re.compile(
             r"(?<!\w)(?:https?://|(?<![.@])www\.)"
-            r"(?:[^\s()<>[\]{}\"']|\([^\s()]*\)|\[[^\s\[\]]*\])+?"
-            r"(?=[.!?,:;\"'()<>[\]{}]*(?:\s|$))",
+            r"(?=[^\W_]|\[)"
+            rf"(?:[^\s()<>[\]{{}}\"'{_EMOJI_STOP_CHARS}]"
+            r"|\([^\s()]*\)|\[[^\s\[\]]*\])+?"
+            rf"(?=[.!?,:;\"'()<>[\]{{}}]*"
+            rf"(?:\s|$|[{_EMOJI_STOP_CHARS}]))",
             re.IGNORECASE,
         )
         self.mention_pattern = re.compile(r"(?<![\w.])@\w+")
@@ -442,7 +463,11 @@ class TweetPreprocessor:
 
             if not any(c.isalnum() for c in token):
                 result.append(token)
-                if any(ch in _CLAUSE_PUNCT for ch in token):
+                wrapped_emo = _WRAPPED_PUNCT_EMOTICON_RE.match(token)
+                if wrapped_emo:
+                    if any(ch in _CLAUSE_PUNCT for ch in wrapped_emo.group(3)):
+                        negating = False
+                elif any(ch in _CLAUSE_PUNCT for ch in token):
                     negating = False
                 continue
 
