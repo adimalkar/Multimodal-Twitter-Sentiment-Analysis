@@ -19,7 +19,7 @@ _ALPHA_DIGIT_RE = re.compile(r"([a-zA-Z])(\d)")
 _DIGIT_ALPHA_RE = re.compile(r"(\d)([a-zA-Z])")
 
 _SCOPE_TOKEN_RE = re.compile(
-    r"""^(["'(\[{\u2018\u201c«]*)(.+?)([.!?,;:"')\]}\u2019\u201d»]*)$"""
+    r"""^(["'(\[{\u2018\u201c«]*)(.+?)([.!?,;:\u2026"')\]}\u2019\u201d»]*)$"""
 )
 
 # Curated ASCII emoticons mapped to sentiment-preserving words.
@@ -67,12 +67,6 @@ _EMOTICON_MAP: dict[str, str] = {
     ":-o": "surprised",
     ":o": "surprised",
 }
-
-_EMOTICON_PATTERN = re.compile(
-    r"(?:^|(?<=\s))("
-    + "|".join(re.escape(k) for k in sorted(_EMOTICON_MAP, key=len, reverse=True))
-    + r")(?=$|\s|[.!?,;])"
-)
 
 # Curated high-frequency sentiment emojis mapped to descriptive words.
 _EMOJI_MAP: dict[str, str] = {
@@ -137,6 +131,12 @@ _EMOJI_STOP_CHARS = (
     + "\U0001f3fb-\U0001f3ff"
 )
 
+_EMOTICON_PATTERN = re.compile(
+    rf"(?:^|(?<=[\s\"'(\[{{\u2018\u201c«{_EMOJI_STOP_CHARS}]))("
+    + "|".join(re.escape(k) for k in sorted(_EMOTICON_MAP, key=len, reverse=True))
+    + rf")(?=$|[\s.!?,;:\u2026\"')\]}}\u2019\u201d»{_EMOJI_STOP_CHARS}])"
+)
+
 _WRAPPED_PUNCT_EMOTICON_RE = re.compile(
     r"""^(["'(\[{\u2018\u201c«]*)(?P<emo>"""
     + "|".join(
@@ -147,7 +147,7 @@ _WRAPPED_PUNCT_EMOTICON_RE = re.compile(
             reverse=True,
         )
     )
-    + r""")([.!?,;:"')\]}\u2019\u201d»]*)$"""
+    + r""")([.!?,;:\u2026"')\]}\u2019\u201d»]*)$"""
 )
 
 _EMOJI_PATTERN = re.compile(
@@ -311,7 +311,30 @@ _NEGATION_CUES = frozenset(
 _CLAUSE_BREAK_WORDS = frozenset(
     {"but", "however", "although", "though", "yet", "except"}
 )
-_CLAUSE_PUNCT = frozenset({".", "!", "?", ",", ";", ":"})
+_CLAUSE_PUNCT = frozenset({".", "!", "?", ",", ";", ":", "\u2026"})
+
+
+def _collapse_elongation(text: str) -> str:
+    """Collapse runs of 3+ identical letters to 2, preserving bare `www.` prefixes."""
+
+    def _sub(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if len(token) == 3 and token.lower() == "www":
+            start, end = match.start(), match.end()
+            before_ok = start == 0 or not (
+                text[start - 1].isalnum() or text[start - 1] == "_"
+            )
+            after_ok = end < len(text) and text[end] == "."
+            if before_ok and after_ok:
+                return token
+        return token[0] * 2
+
+    return _ELONGATION_RE.sub(_sub, text)
+
+
+def _has_elongation(word: str) -> bool:
+    """Return True if a token has an elongated letter run other than bare `www.`."""
+    return _collapse_elongation(word) != word
 
 
 def _normalize_unicode(text: str) -> str:
@@ -415,9 +438,9 @@ class TweetPreprocessor:
         self.url_pattern = re.compile(
             r"(?<!\w)(?:https?://|(?<![.@])www\.)"
             r"(?=[^\W_]|\[)"
-            rf"(?:[^\s()<>[\]{{}}\"'{_EMOJI_STOP_CHARS}]"
+            rf"(?:[^\s()<>[\]{{}}\"'«»\u2026{_EMOJI_STOP_CHARS}]"
             r"|\([^\s()]*\)|\[[^\s\[\]]*\])+?"
-            rf"(?=[.!?,:;\"'()<>[\]{{}}]*"
+            rf"(?=[.!?,:;\"'()<>[\]{{}}«»\u2026]*"
             rf"(?:\s|$|[{_EMOJI_STOP_CHARS}]))",
             re.IGNORECASE,
         )
@@ -477,7 +500,19 @@ class TweetPreprocessor:
             )
             lower_core = core.replace("’", "'").lower()
 
-            if core in _EMOTICON_MAP or lower_core in _PUNCT_EMOTICONS_LOWER:
+            rest = token[len(leading) :]
+            url_match = self.url_pattern.match(rest)
+            is_url = url_match is not None and not any(
+                c.isalnum() for c in rest[url_match.end() :]
+            )
+            is_mention = self.mention_pattern.fullmatch(core) is not None
+
+            if (
+                is_url
+                or is_mention
+                or core in _EMOTICON_MAP
+                or lower_core in _PUNCT_EMOTICONS_LOWER
+            ):
                 result.append(token)
             elif lower_core in _CLAUSE_BREAK_WORDS:
                 negating = False
@@ -540,7 +575,7 @@ class TweetPreprocessor:
 
         # 6. Normalize repeated letters (3+ -> 2, preserving valid doubles like 'good')
         if self.normalize_elongation:
-            cleaned = _ELONGATION_RE.sub(r"\1\1", cleaned)
+            cleaned = _collapse_elongation(cleaned)
 
         # 7. Expand contractions and normalize Twitter slang
         preserve_case = not self.lowercase
@@ -658,7 +693,7 @@ class TweetPreprocessor:
         mention_count = len(self.mention_pattern.findall(text_without_urls))
         url_count = len(url_matches)
         emoji_count = len(_EMOJI_PATTERN.findall(text_without_urls))
-        elongated_count = sum(1 for w in content_words if _ELONGATION_RE.search(w))
+        elongated_count = sum(1 for w in content_words if _has_elongation(w))
         has_negation = self._count_negations(text_without_urls_or_mentions) > 0
 
         return {
