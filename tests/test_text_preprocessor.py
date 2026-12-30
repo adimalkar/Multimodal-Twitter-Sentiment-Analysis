@@ -109,6 +109,15 @@ class TestUrlsMentionsAndRetweets:
         assert pp.clean_text("Local http://[::1]:8080/api") == "local <URL>"
         assert pp.clean_text("IDN https://münchen.de/test") == "idn <URL>"
 
+    def test_url_pattern_preserves_guillemets_and_unicode_ellipsis(self):
+        pp = TweetPreprocessor(url_token="<URL>")
+        assert pp.clean_text("See «https://t.co/abc» now") == "see « <URL> » now"
+        assert pp.clean_text("See «https://t.co/abc», now") == "see « <URL> », now"
+        assert pp.clean_text("See https://t.co/abc… now") == "see <URL> … now"
+        assert pp.clean_text("See https://t.co/abc…! now") == "see <URL> …! now"
+        assert pp.clean_text("Check http://… wow") == "check http://… wow"
+        assert pp.clean_text("Check www.… wow") == "check www.… wow"
+
 
 class TestHashtagHandling:
     def test_splits_camelcase_acronyms_underscores_and_digits(self):
@@ -152,6 +161,18 @@ class TestEmoticonsAndEmojis:
         pp = TweetPreprocessor()
         assert pp.clean_text("Great job 👍🏻👏🏽") == "great job thumbs up applause"
 
+    def test_emoticons_wrapped_in_delimiters_or_glued_to_emojis(self):
+        pp = TweetPreprocessor()
+        assert pp.clean_text('I feel ":)" today') == 'i feel " smile " today'
+        assert pp.clean_text("I feel ':)' today") == "i feel ' smile ' today"
+        assert pp.clean_text("Not bad (:D) really") == "not bad ( laugh ) really"
+        assert pp.clean_text("Good [:)]") == "good [ smile ]"
+        assert pp.clean_text("Great :)🔥") == "great smile fire"
+        assert pp.clean_text("Great 😊:D") == "great happy laugh"
+        assert pp.clean_text("love <3🔥") == "love love fire"
+        assert pp.clean_text('He said "great :)!"') == 'he said "great smile !"'
+        assert pp.clean_text("foo:p bar") == "foo:p bar"
+
 
 class TestElongationContractionsAndSlang:
     def test_normalizes_elongated_characters_preserving_valid_doubles(self):
@@ -165,6 +186,19 @@ class TestElongationContractionsAndSlang:
     def test_disable_elongation_normalization(self):
         pp = TweetPreprocessor(normalize_elongation=False)
         assert pp.clean_text("sooooo") == "sooooo"
+
+    def test_elongation_preserves_bare_www_prefix_only(self):
+        pp = TweetPreprocessor()
+        assert pp.clean_text("I typed www. by mistake") == "i typed www. by mistake"
+        assert pp.clean_text("I typed www.!") == "i typed www.!"
+        assert pp.clean_text("Go to www.. now") == "go to www.. now"
+        assert pp.clean_text("Check www.🔥") == "check www. fire"
+        assert pp.clean_text("Check wwww.") == "check ww."
+        assert pp.clean_text("awww. so cute!") == "aww. so cute!"
+        pp_cased = TweetPreprocessor(lowercase=False)
+        assert (
+            pp_cased.clean_text("I typed WWW. by mistake") == "I typed WWW. by mistake"
+        )
 
     def test_expands_contractions_and_preserves_case_when_not_lowercased(self):
         pp = TweetPreprocessor(lowercase=False)
@@ -290,6 +324,36 @@ class TestNegationScoping:
         assert pp.clean_text("Nowhere's safe") == "nowhere's safe_NEG"
         assert pp.clean_text("Nobody'd know") == "nobody'd know_NEG"
         assert pp.clean_text("Nobody'll care") == "nobody'll care_NEG"
+
+    def test_unicode_ellipsis_terminates_negation_scope(self):
+        pp = TweetPreprocessor(mark_negation=True)
+        assert pp.clean_text("Not good… really great") == "not good_NEG… really great"
+        assert pp.clean_text("Not good … really great") == "not good_NEG … really great"
+        assert (
+            pp.clean_text('Not "good…" really great') == 'not "good_NEG…" really great'
+        )
+        pp_raw = TweetPreprocessor(mark_negation=True, normalize_emoticons=False)
+        assert pp_raw.clean_text("Not bad :)… really") == "not bad_NEG :)… really"
+
+    def test_standalone_scope_negations_skips_raw_urls_and_mentions(self):
+        pp = TweetPreprocessor()
+        assert pp.scope_negations("Not https://t.co/abc good") == (
+            "Not https://t.co/abc good_NEG"
+        )
+        assert pp.scope_negations("Not https://t.co/abc. Good") == (
+            "Not https://t.co/abc. Good"
+        )
+        assert pp.scope_negations("Not https://t.co/abc… Good") == (
+            "Not https://t.co/abc… Good"
+        )
+        wiki = "https://en.wikipedia.org/wiki/Python_(programming_language)"
+        assert pp.scope_negations(f"Not ({wiki}). Good") == f"Not ({wiki}). Good"
+        assert pp.scope_negations("Not @alice good") == "Not @alice good_NEG"
+        assert pp.scope_negations("Not @alice, good") == "Not @alice, good"
+        assert pp.scope_negations("Not (@alice) good") == "Not (@alice) good_NEG"
+        assert pp.scope_negations("Not email@example.com good") == (
+            "Not email@example.com_NEG good_NEG"
+        )
 
 
 class TestBatchProcess:
@@ -459,10 +523,22 @@ class TestExtractFeatures:
         bare_excl = pp.extract_features("I typed www.!")
         assert bare_excl["url_count"] == 0
         assert bare_excl["exclamation_count"] == 1
+        assert bare_excl["elongated_count"] == 0
+        assert bare_excl["cleaned_text"] == "i typed www.!"
 
         bare_q = pp.extract_features("I typed www.?")
         assert bare_q["url_count"] == 0
         assert bare_q["question_count"] == 1
+        assert bare_q["elongated_count"] == 0
+        assert bare_q["cleaned_text"] == "i typed www.?"
+
+        real_elong = pp.extract_features("awww. so cute!")
+        assert real_elong["elongated_count"] == 1
+        assert real_elong["cleaned_text"] == "aww. so cute!"
+
+        guillemet_url = pp.extract_features("See «https://t.co/abc» now")
+        assert guillemet_url["url_count"] == 1
+        assert guillemet_url["cleaned_text"] == "see « » now"
 
         glued_emoji = pp.extract_features("Check https://example.com🔥")
         assert glued_emoji["url_count"] == 1
